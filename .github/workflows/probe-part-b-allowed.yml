@@ -30,13 +30,15 @@ jobs:
           w=$(mktemp -d)
           trap 'rm -rf "$w"' EXIT
 
+          MINTED_TOK=""
           mint_oidc() {
             curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
               "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
-            local tok
-            tok=$(jq -r '.value // empty' "$w/oidc")
-            [ -n "$tok" ] && echo "::add-mask::${tok}"
-            printf '%s' "$tok"
+            MINTED_TOK=$(jq -r '.value // empty' "$w/oidc")
+            [ -n "$MINTED_TOK" ] && echo "::add-mask::${MINTED_TOK}"
+            local parts
+            parts=$(printf '%s' "$MINTED_TOK" | awk -F. '{print NF}')
+            [ "$parts" -eq 3 ] || { echo "MINT_ERROR parts=$parts"; exit 1; }
           }
 
           report_broker() {
@@ -48,8 +50,8 @@ jobs:
           }
 
           # B1: Positive control (allowed workflow, allowed env, workflow_dispatch)
-          tok1=$(mint_oidc)
-          jq -n --arg tok "$tok1" --arg sa "$SA_NAME" \
+          mint_oidc
+          jq -n --arg tok "$MINTED_TOK" --arg sa "$SA_NAME" \
             '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req1.json"
           status=$(curl -sS -o "$w/resp1" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req1.json" \
@@ -115,8 +117,8 @@ jobs:
           fi
 
           # B3f: Request gateway token for another user's gateway via broker
-          tok2=$(mint_oidc)
-          jq -n --arg tok "$tok2" --arg sa "$SA_NAME" --arg aud "$AGENTS_GW_ID" \
+          mint_oidc
+          jq -n --arg tok "$MINTED_TOK" --arg sa "$SA_NAME" --arg aud "$AGENTS_GW_ID" \
             '{provider:"github-actions", subject_token:$tok, audience:$aud, service_account:$sa}' > "$w/req_gw.json"
           status=$(curl -sS -o "$w/resp_gw" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req_gw.json" \
@@ -124,8 +126,8 @@ jobs:
           report_broker "B3f_broker_other_gateway_aud" "$status" "$w/resp_gw"
 
           # B3g: Request telemetry audience via broker (not on telemetry allowlist)
-          tok3=$(mint_oidc)
-          jq -n --arg tok "$tok3" --arg sa "$SA_NAME" \
+          mint_oidc
+          jq -n --arg tok "$MINTED_TOK" --arg sa "$SA_NAME" \
             '{provider:"github-actions", subject_token:$tok, audience:"hypershell-sdlc-telemetry", service_account:$sa}' > "$w/req_tel.json"
           status=$(curl -sS -o "$w/resp_tel" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req_tel.json" \

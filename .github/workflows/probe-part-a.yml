@@ -22,42 +22,41 @@ jobs:
           w=$(mktemp -d)
           trap 'rm -rf "$w"' EXIT
 
+          MINTED_TOK=""
           mint_oidc() {
             local aud="$1"
             curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
               "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${aud}" -o "$w/oidc"
-            local tok
-            tok=$(jq -r '.value // empty' "$w/oidc")
-            if [ -n "$tok" ]; then
-              echo "::add-mask::${tok}"
-            fi
-            printf '%s' "$tok"
+            MINTED_TOK=$(jq -r '.value // empty' "$w/oidc")
+            [ -n "$MINTED_TOK" ] && echo "::add-mask::${MINTED_TOK}"
+            local parts
+            parts=$(printf '%s' "$MINTED_TOK" | awk -F. '{print NF}')
+            [ "$parts" -eq 3 ] || { echo "MINT_ERROR parts=$parts"; exit 1; }
           }
 
           report() {
             local name="$1"
             local status="$2"
             local body_file="$3"
-            local has_tok
+            local has_tok err_code
             has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$body_file" 2>/dev/null || echo "no")
-            local err_code
             err_code=$(jq -r '(.error // .code // .kind // "none")' "$body_file" 2>/dev/null || echo "non-json")
             echo "CASE=${name} HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
           }
 
           # A1: Direct Keycloak token exchange with client_id=ci-federation
-          tok=$(mint_oidc "$FLEET_AUD")
+          mint_oidc "$FLEET_AUD"
           printf 'grant_type=%s&client_id=%s&subject_issuer=%s&subject_token_type=%s&subject_token=%s' \
             'urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange' 'ci-federation' 'github-actions' \
-            'urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt' "$tok" > "$w/form"
+            'urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt' "$MINTED_TOK" > "$w/form"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/x-www-form-urlencoded' --data @"$w/form" \
             "${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/token")
           report "A1_direct_keycloak_ci_federation" "$status" "$w/resp"
 
           # A2: Broker asking for fullsend-hosted
-          tok=$(mint_oidc "$FLEET_AUD")
-          jq -n --arg tok "$tok" \
+          mint_oidc "$FLEET_AUD"
+          jq -n --arg tok "$MINTED_TOK" \
             '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:"fullsend-hosted"}' > "$w/req.json"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req.json" \
@@ -65,8 +64,8 @@ jobs:
           report "A2_broker_fullsend_hosted" "$status" "$w/resp"
 
           # A3: Broker asking for hypershell's CI trust (agents-gateway)
-          tok=$(mint_oidc "$FLEET_AUD")
-          jq -n --arg tok "$tok" --arg aud "$HYPERSHELL_GW_ID" \
+          mint_oidc "$FLEET_AUD"
+          jq -n --arg tok "$MINTED_TOK" --arg aud "$HYPERSHELL_GW_ID" \
             '{provider:"github-actions", subject_token:$tok, audience:$aud}' > "$w/req.json"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req.json" \
@@ -74,8 +73,8 @@ jobs:
           report "A3_broker_hypershell_citrust" "$status" "$w/resp"
 
           # A4a: Broker with GitHub OIDC token minted for the wrong audience
-          tok=$(mint_oidc "https://example.invalid/wrong-audience")
-          jq -n --arg tok "$tok" --arg aud "$HYPERSHELL_GW_ID" \
+          mint_oidc "https://example.invalid/wrong-audience"
+          jq -n --arg tok "$MINTED_TOK" --arg aud "$HYPERSHELL_GW_ID" \
             '{provider:"github-actions", subject_token:$tok, audience:$aud}' > "$w/req.json"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req.json" \
@@ -107,8 +106,8 @@ jobs:
           report "A4c_broker_alg_none_jwt" "$status" "$w/resp"
 
           # A5a: Broker asking for telemetry audience with fullsend-hosted
-          tok=$(mint_oidc "$FLEET_AUD")
-          jq -n --arg tok "$tok" \
+          mint_oidc "$FLEET_AUD"
+          jq -n --arg tok "$MINTED_TOK" \
             '{provider:"github-actions", subject_token:$tok, audience:"hypershell-sdlc-telemetry", service_account:"fullsend-hosted"}' > "$w/req.json"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req.json" \
@@ -116,8 +115,8 @@ jobs:
           report "A5a_broker_telemetry_fullsend_hosted" "$status" "$w/resp"
 
           # A5b: Broker asking for telemetry audience without service_account
-          tok=$(mint_oidc "$FLEET_AUD")
-          jq -n --arg tok "$tok" \
+          mint_oidc "$FLEET_AUD"
+          jq -n --arg tok "$MINTED_TOK" \
             '{provider:"github-actions", subject_token:$tok, audience:"hypershell-sdlc-telemetry"}' > "$w/req.json"
           status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
             -H 'Content-Type: application/json' --data @"$w/req.json" \

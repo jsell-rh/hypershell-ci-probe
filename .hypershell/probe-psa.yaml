@@ -1,0 +1,17 @@
+apiVersion: hypershell.redhat.io/v1
+kind: PlatformServiceAccount
+metadata:
+  name: ci-probe-sa
+  description: Throwaway probe service account for CI identity verification
+spec:
+  owners:
+    - jsell
+  federated_credentials:
+    - name: probe-main-dispatch
+      provider: github-actions
+      subject:
+        repository: jsell-rh/hypershell-ci-probe
+        environment: probe-allowed
+        workflow_ref: jsell-rh/hypershell-ci-probe/.github/workflows/probe-part-b-allowed.yml@refs/heads/main
+        events:
+          - workflow_dispatch

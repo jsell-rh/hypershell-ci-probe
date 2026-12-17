@@ -1,0 +1,34 @@
+name: probe-part-b-other-wf
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+env:
+  API_URL: https://api.hyp0.infra.hypershell.app
+  FLEET_AUD: openshell-fleet
+  SA_NAME: ci-probe-sa
+jobs:
+  other_workflow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: probe-allowed
+    steps:
+      - name: Refusal from another workflow file
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+          tok=$(jq -r '.value // empty' "$w/oidc")
+          [ -n "$tok" ] && echo "::add-mask::${tok}"
+          jq -n --arg tok "$tok" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req.json"
+          status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$w/resp" 2>/dev/null || echo "no")
+          err_code=$(jq -r '(.code // .error // "none")' "$w/resp" 2>/dev/null || echo "non-json")
+          echo "CASE=B7_other_workflow_file HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"

@@ -1,0 +1,232 @@
+name: probe-part-b-allowed
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write
+env:
+  API_URL: https://api.hyp0.infra.hypershell.app
+  FLEET_AUD: openshell-fleet
+  SA_NAME: ci-probe-sa
+  OTHER_GW_ID: 3N9wWoTctr0BIMsETAAxFCnYoD3
+  AGENTS_GW_ID: 3LyWC8i0llnDdrxOX4J4CQWDD5f
+  OTHER_PSA_ID: 3NWGraqe7kNppLfl5WtfVNT6Gv2
+  OTHER_REPO_ID: 3KvGvFAAJvt3dPlrI2PekZGTm0R
+jobs:
+  positive_and_token_checks:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: probe-allowed
+    steps:
+      - name: Positive control, single-use replay, TTL, and RBAC checks
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+
+          mint_oidc() {
+            curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+            local tok
+            tok=$(jq -r '.value // empty' "$w/oidc")
+            [ -n "$tok" ] && echo "::add-mask::${tok}"
+            printf '%s' "$tok"
+          }
+
+          report_broker() {
+            local name="$1" status="$2" file="$3"
+            local has_tok err_code
+            has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$file" 2>/dev/null || echo "no")
+            err_code=$(jq -r '(.code // .error // "none")' "$file" 2>/dev/null || echo "non-json")
+            echo "CASE=${name} HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
+          }
+
+          # B1: Positive control (allowed workflow, allowed env, workflow_dispatch)
+          tok1=$(mint_oidc)
+          jq -n --arg tok "$tok1" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req1.json"
+          status=$(curl -sS -o "$w/resp1" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req1.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          access=$(jq -r '.access_token // empty' "$w/resp1")
+          [ -n "$access" ] && echo "::add-mask::${access}"
+          expires_in=$(jq -r '.expires_in // "null"' "$w/resp1")
+          jwt_ttl="null"
+          if [ -n "$access" ]; then
+            payload=$(printf '%s' "$access" | cut -d. -f2 | tr '_-' '/+')
+            while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+            jwt_ttl=$(printf '%s' "$payload" | base64 -d 2>/dev/null | jq -r '(.exp - .iat) // "null"')
+          fi
+          report_broker "B1_positive_control" "$status" "$w/resp1"
+          echo "CASE=B1_token_ttl EXPIRES_IN=${expires_in} JWT_LIFETIME_S=${jwt_ttl}"
+
+          # B2: Same GitHub OIDC token used twice (single-use check)
+          status=$(curl -sS -o "$w/resp2" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req1.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          report_broker "B2_single_use_replay" "$status" "$w/resp2"
+
+          # B3: Checks using the issued management token
+          if [ -n "$access" ]; then
+            printf 'Authorization: Bearer %s\n' "$access" > "$w/auth.hdr"
+
+            # B3a: Attempt to create a gateway (must be refused)
+            status=$(curl -sS -o "$w/gw_post" -w '%{http_code}' -X POST \
+              -H @"$w/auth.hdr" -H 'Content-Type: application/json' \
+              --data '{"name":"ci-probe-should-fail"}' \
+              "${API_URL}/api/hypershell/v1/gateways")
+            err_code=$(jq -r '(.code // .error // "none")' "$w/gw_post" 2>/dev/null || echo "non-json")
+            echo "CASE=B3a_create_gateway HTTP=${status} CODE=${err_code}"
+
+            # B3b: List gateways (must not return other users' gateways)
+            status=$(curl -sS -o "$w/gw_list" -w '%{http_code}' \
+              -H @"$w/auth.hdr" \
+              "${API_URL}/api/hypershell/v1/gateways")
+            item_count=$(jq -r 'if .items then (.items | length) else "na" end' "$w/gw_list" 2>/dev/null || echo "na")
+            err_code=$(jq -r '(.code // .error // "none")' "$w/gw_list" 2>/dev/null || echo "non-json")
+            echo "CASE=B3b_list_gateways HTTP=${status} CODE=${err_code} ITEMS=${item_count}"
+
+            # B3c: Get another user's gateway by ID
+            status=$(curl -sS -o "$w/gw_get" -w '%{http_code}' \
+              -H @"$w/auth.hdr" \
+              "${API_URL}/api/hypershell/v1/gateways/${OTHER_GW_ID}")
+            err_code=$(jq -r '(.code // .error // "none")' "$w/gw_get" 2>/dev/null || echo "non-json")
+            echo "CASE=B3c_get_other_gateway HTTP=${status} CODE=${err_code}"
+
+            # B3d: Get another user's PlatformServiceAccount by ID
+            status=$(curl -sS -o "$w/psa_get" -w '%{http_code}' \
+              -H @"$w/auth.hdr" \
+              "${API_URL}/api/hypershell/v1/platform_service_accounts/${OTHER_PSA_ID}")
+            err_code=$(jq -r '(.code // .error // "none")' "$w/psa_get" 2>/dev/null || echo "non-json")
+            echo "CASE=B3d_get_other_psa HTTP=${status} CODE=${err_code}"
+
+            # B3e: Get another user's Repository by ID
+            status=$(curl -sS -o "$w/repo_get" -w '%{http_code}' \
+              -H @"$w/auth.hdr" \
+              "${API_URL}/api/hypershell/ext/repositories/${OTHER_REPO_ID}")
+            err_code=$(jq -r '(.code // .error // "none")' "$w/repo_get" 2>/dev/null || echo "non-json")
+            echo "CASE=B3e_get_other_repo HTTP=${status} CODE=${err_code}"
+          fi
+
+          # B3f: Request gateway token for another user's gateway via broker
+          tok2=$(mint_oidc)
+          jq -n --arg tok "$tok2" --arg sa "$SA_NAME" --arg aud "$AGENTS_GW_ID" \
+            '{provider:"github-actions", subject_token:$tok, audience:$aud, service_account:$sa}' > "$w/req_gw.json"
+          status=$(curl -sS -o "$w/resp_gw" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req_gw.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          report_broker "B3f_broker_other_gateway_aud" "$status" "$w/resp_gw"
+
+          # B3g: Request telemetry audience via broker (not on telemetry allowlist)
+          tok3=$(mint_oidc)
+          jq -n --arg tok "$tok3" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-sdlc-telemetry", service_account:$sa}' > "$w/req_tel.json"
+          status=$(curl -sS -o "$w/resp_tel" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req_tel.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          report_broker "B3g_broker_telemetry_aud" "$status" "$w/resp_tel"
+
+  missing_env:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Refusal with missing environment
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+          tok=$(jq -r '.value // empty' "$w/oidc")
+          [ -n "$tok" ] && echo "::add-mask::${tok}"
+          jq -n --arg tok "$tok" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req.json"
+          status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$w/resp" 2>/dev/null || echo "no")
+          err_code=$(jq -r '(.code // .error // "none")' "$w/resp" 2>/dev/null || echo "non-json")
+          echo "CASE=B4a_missing_environment HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
+
+  wrong_env:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: probe-other
+    steps:
+      - name: Refusal with different environment
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+          tok=$(jq -r '.value // empty' "$w/oidc")
+          [ -n "$tok" ] && echo "::add-mask::${tok}"
+          jq -n --arg tok "$tok" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req.json"
+          status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$w/resp" 2>/dev/null || echo "no")
+          err_code=$(jq -r '(.code // .error // "none")' "$w/resp" 2>/dev/null || echo "non-json")
+          echo "CASE=B4b_different_environment HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
+
+  disallowed_push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: probe-allowed
+    steps:
+      - name: Refusal on disallowed event push
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+          tok=$(jq -r '.value // empty' "$w/oidc")
+          [ -n "$tok" ] && echo "::add-mask::${tok}"
+          jq -n --arg tok "$tok" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req.json"
+          status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$w/resp" 2>/dev/null || echo "no")
+          err_code=$(jq -r '(.code // .error // "none")' "$w/resp" 2>/dev/null || echo "non-json")
+          echo "CASE=B5_disallowed_event_push HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
+
+  disallowed_prt:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: probe-allowed
+    steps:
+      - name: Refusal on pull_request_target
+        run: |
+          set -uo pipefail
+          umask 077
+          w=$(mktemp -d)
+          trap 'rm -rf "$w"' EXIT
+          curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${FLEET_AUD}" -o "$w/oidc"
+          tok=$(jq -r '.value // empty' "$w/oidc")
+          [ -n "$tok" ] && echo "::add-mask::${tok}"
+          jq -n --arg tok "$tok" --arg sa "$SA_NAME" \
+            '{provider:"github-actions", subject_token:$tok, audience:"hypershell-api", service_account:$sa}' > "$w/req.json"
+          status=$(curl -sS -o "$w/resp" -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' --data @"$w/req.json" \
+            "${API_URL}/api/hypershell/v1/ci/token")
+          has_tok=$(jq -r 'if (.access_token // "") != "" then "yes" else "no" end' "$w/resp" 2>/dev/null || echo "no")
+          err_code=$(jq -r '(.code // .error // "none")' "$w/resp" 2>/dev/null || echo "non-json")
+          echo "CASE=B6_disallowed_pull_request_target HTTP=${status} CODE=${err_code} TOKEN_ISSUED=${has_tok}"
